@@ -71,6 +71,8 @@ function PrivateChats() {
   const [search, setSearch] = useState('');
   const [results, setResults] = useState([]);
   const [content, setContent] = useState('');
+  const [originalDraft, setOriginalDraft] = useState(null);
+  const [draftSelection, setDraftSelection] = useState(null);
   const [review, setReview] = useState(null);
   const [clarified, setClarified] = useState('');
   const [analysisLoading, setAnalysisLoading] = useState(false);
@@ -168,6 +170,15 @@ function PrivateChats() {
     }
   }
 
+  function applyLiveSuggestion(item, option) {
+    if (!option.paraphrase) return;
+    setOriginalDraft(content);
+    setDraftSelection({ item, option });
+    setContent(option.paraphrase);
+    setLiveAnalysis(null);
+    setDismissedLive(true);
+  }
+
   async function findUsers(e) {
     e.preventDefault();
     if (search.trim().length < 2) return;
@@ -188,6 +199,8 @@ function PrivateChats() {
       setFinalApproved(false);
       setRewriteSuggestion(null);
       setContent('');
+      setOriginalDraft(null);
+      setDraftSelection(null);
       setLiveAnalysis(null);
       setSelectedAmbiguities({});
       setDismissedLive(false);
@@ -236,21 +249,24 @@ function PrivateChats() {
   async function beginReview() {
     const message = content.trim();
     if (!message || !active) return null;
+    const originalMessage = (originalDraft || message).trim();
     try {
       setAnalysisLoading(true);
       setErr('');
       const r = await api.post(
         `/direct-chats/${active.id}/analyze`,
         {
-          content: message,
+          content: originalMessage,
           allow_external_provider: externalConsent,
           use_conversation_context: useConversationContext
         }
       );
       setReview(r.data);
       setClarified(message);
-      setFinalApproved(!r.data.analysis.needs_clarification);
-      setSelectedAmbiguities({});
+      setFinalApproved(!r.data.analysis.needs_clarification && message === originalMessage);
+      setSelectedAmbiguities(draftSelection
+        ? { [draftSelection.item.text_span]: draftSelection.option }
+        : {});
       setRewriteSuggestion(null);
       setLiveAnalysis(null);
       return r.data;
@@ -287,6 +303,8 @@ async function confirmSend() {
     );
 
     setContent('');
+    setOriginalDraft(null);
+    setDraftSelection(null);
     setReview(null);
     setClarified('');
     setLiveAnalysis(null);
@@ -474,6 +492,11 @@ async function cancelReview() {
                           <li key={i}>{option.label || option.meaning} — {option.paraphrase}</li>
                         ))}
                       </ul>
+                      {selectedAmbiguities[item.text_span] && (
+                        <p className="mt-2 text-sm text-green-800">
+                          Intended meaning: {selectedAmbiguities[item.text_span].meaning}
+                        </p>
+                      )}
                       <div className="flex flex-wrap gap-2 mt-3">
                         {item.interpretations.map((option, i) => {
                           const selected = selectedAmbiguities[item.text_span] === option;
@@ -587,67 +610,71 @@ async function cancelReview() {
 
           {!review && (
             <>
-              {liveAnalysis?.needs_clarification && (
-                <div className="border border-amber-200 bg-amber-50 rounded-xl p-3 mb-3">
-                  <div className="flex justify-between items-start gap-3">
-                    <div>
-                      <p className="font-semibold text-amber-900">
-                        Possible ambiguity detected
-                      </p>
-                      <p className="text-xs text-slate-600 mt-1">
-                        {liveLoading ? 'Updating live analysis...' : 'Choose a meaning to review a clarified draft'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="text-xs text-slate-600"
-                      onClick={() => {
-                        setDismissedLive(true);
-                        setLiveAnalysis(null);
-                      }}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                  <div className="space-y-2 mt-3">
-                    {liveAnalysis.ambiguities.map((item, index) => (
-                      <div key={index} className="bg-white rounded-lg p-3">
-                        <p className="font-semibold text-sm">
-                          "{item.text_span}" · {item.type}
-                        </p>
-                        <div className="flex flex-wrap gap-2 mt-2">
-                          {item.interpretations.map((option, i) => (
-                            <button
-                              type="button"
-                              key={i}
-                              className="text-xs px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800"
-                              onClick={() => chooseInterpretation(item, option)}
-                            >
-                              {option.label || option.meaning}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
               {liveAnalysis?.resolved_interpretation && (
                 <p className="text-xs text-green-800 mb-2">
                   Context suggests {liveAnalysis.resolved_interpretation.label || liveAnalysis.resolved_interpretation.meaning}
                 </p>
               )}
             <form onSubmit={analyzeDraft} className="flex gap-2">
-              <input
-                className="field"
-                value={content}
-                onChange={e => {
-                  setContent(e.target.value);
-                  setDismissedLive(false);
-                }}
-                placeholder="Write a private message..."
-                disabled={!active || analysisLoading}
-              />
+              <div className="relative min-w-0 flex-1">
+                {!dismissedLive && (liveLoading || liveAnalysis?.needs_clarification) && (
+                  <div className="absolute bottom-full left-0 right-0 z-20 mb-2 max-h-72 overflow-y-auto rounded-xl border border-amber-200 bg-amber-50 p-3 shadow-lg">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="font-semibold text-amber-900">Meaning suggestions</p>
+                        <p className="mt-1 text-xs text-slate-600">
+                          {liveLoading ? 'Checking possible meanings...' : 'Choose an option to replace your draft with a clarified sentence.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="text-xs text-slate-600"
+                        onClick={() => {
+                          setDismissedLive(true);
+                          setLiveAnalysis(null);
+                        }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    {liveAnalysis?.ambiguities.map((item, index) => (
+                      <div key={`${item.text_span}-${index}`} className="mt-2 rounded-lg bg-white p-3">
+                        <p className="text-sm font-semibold">{item.text_span} · {item.type}</p>
+                        <div className="mt-2 space-y-2">
+                          {item.interpretations.map((option, optionIndex) => (
+                            <button
+                              type="button"
+                              key={optionIndex}
+                              className="block w-full rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-left hover:bg-indigo-100"
+                              onClick={() => applyLiveSuggestion(item, option)}
+                            >
+                              <span className="block text-xs font-semibold text-indigo-900">
+                                {option.label || option.meaning}
+                              </span>
+                              <span className="mt-1 block text-xs text-slate-600">
+                                {option.paraphrase}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <input
+                  className="field"
+                  value={content}
+                  onChange={e => {
+                    setContent(e.target.value);
+                    setOriginalDraft(null);
+                    setDraftSelection(null);
+                    setSelectedAmbiguities({});
+                    setDismissedLive(false);
+                  }}
+                  placeholder="Write a private message..."
+                  disabled={!active || analysisLoading}
+                />
+              </div>
 
               <button
                 className="btn"

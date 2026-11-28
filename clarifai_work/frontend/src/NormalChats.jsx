@@ -8,8 +8,11 @@ export default function NormalChats() {
   const [active, setActive] = useState(null);
   const [messages, setMessages] = useState([]);
   const [content, setContent] = useState('');
+  const [originalDraft, setOriginalDraft] = useState(null);
+  const [draftSelection, setDraftSelection] = useState(null);
   const [liveAnalysis, setLiveAnalysis] = useState(null);
   const [liveLoading, setLiveLoading] = useState(false);
+  const [dismissedLive, setDismissedLive] = useState(false);
   const [externalConsent, setExternalConsent] = useState(false);
   const [useContext, setUseContext] = useState(true);
   const [review, setReview] = useState(null);
@@ -49,7 +52,7 @@ export default function NormalChats() {
 
   useEffect(() => {
     const draft = content.trim();
-    if (!active || draft.length < 3 || review) {
+    if (!active || draft.length < 3 || dismissedLive || review) {
       setLiveAnalysis(null);
       setLiveLoading(false);
       return undefined;
@@ -82,7 +85,16 @@ export default function NormalChats() {
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [content, active?.id, externalConsent, useContext, review?.review_token]);
+  }, [content, active?.id, dismissedLive, externalConsent, useContext, review?.review_token]);
+
+  function applyLiveSuggestion(item, option) {
+    if (!option.paraphrase) return;
+    setOriginalDraft(content);
+    setDraftSelection({ item, option });
+    setContent(option.paraphrase);
+    setLiveAnalysis(null);
+    setDismissedLive(true);
+  }
 
   async function openChat(chatId) {
     setError('');
@@ -92,7 +104,10 @@ export default function NormalChats() {
     setFinalContent('');
     setFinalApproved(false);
     setLiveAnalysis(null);
+    setDismissedLive(false);
     setContent('');
+    setOriginalDraft(null);
+    setDraftSelection(null);
     setExternalConsent(false);
     setUseContext(true);
     try {
@@ -109,6 +124,9 @@ export default function NormalChats() {
       const response = await api.post('/chats', { title: 'New conversation' });
       await loadChats();
       setMessages([]);
+      setDismissedLive(false);
+      setOriginalDraft(null);
+      setDraftSelection(null);
       setExternalConsent(false);
       setUseContext(true);
       setActive(response.data);
@@ -120,19 +138,20 @@ export default function NormalChats() {
   async function beginReview() {
     const draft = content.trim();
     if (!active || !draft) return null;
+    const originalDraftContent = (originalDraft || draft).trim();
     setReviewLoading(true);
     setError('');
     try {
       const response = await api.post(`/chats/${active.id}/analyze`, {
-        content: draft,
+        content: originalDraftContent,
         allow_external_provider: externalConsent,
         use_conversation_context: useContext,
       });
       setReview(response.data);
-      setSelected(null);
+      setSelected(draftSelection);
       setSuggestion(null);
-      setFinalContent(response.data.original_content);
-      setFinalApproved(!response.data.analysis.needs_clarification);
+      setFinalContent(draft);
+      setFinalApproved(!response.data.analysis.needs_clarification && draft === originalDraftContent);
       setLiveAnalysis(null);
       return response.data;
     } catch (requestError) {
@@ -191,6 +210,8 @@ export default function NormalChats() {
       setFinalContent('');
       setFinalApproved(false);
       setContent('');
+      setOriginalDraft(null);
+      setDraftSelection(null);
       await loadChats();
     } catch (requestError) {
       setError(requestError.response?.data?.detail || 'Message could not be sent.');
@@ -268,29 +289,6 @@ export default function NormalChats() {
             {!active && <p className="text-slate-400 text-center mt-20">Select or create a conversation.</p>}
           </div>
 
-          {!review && liveAnalysis?.needs_clarification && (
-            <div className="border border-amber-200 bg-amber-50 rounded-xl p-3 mb-3">
-              <p className="font-semibold text-amber-900">Which meaning did you intend?</p>
-              <p className="text-xs text-slate-600 mt-1">
-                {liveLoading ? 'Updating analysis…' : `${liveAnalysis.ambiguity_count} possible ambiguity(ies)`}
-              </p>
-              {liveAnalysis.ambiguities.map((item, index) => (
-                <div key={`${item.text_span}-${index}`} className="bg-white rounded-lg p-3 mt-2">
-                  <p className="font-semibold text-sm">{item.text_span} · {item.type}</p>
-                  <div className="flex flex-wrap gap-2 mt-2">
-                    {item.interpretations.map((option, optionIndex) => (
-                      <button key={optionIndex} type="button"
-                        className="text-xs px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50"
-                        onClick={() => chooseInterpretation(item, option)}>
-                        {option.label || option.meaning}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
           {review && (
             <div className="border border-indigo-200 rounded-xl p-4 mb-4 bg-indigo-50 space-y-3">
               <h3 className="font-bold text-lg">Review before sending</h3>
@@ -318,6 +316,11 @@ export default function NormalChats() {
                         </button>
                       ))}
                     </div>
+                    {selected?.item.text_span === item.text_span && (
+                      <p className="mt-2 text-sm text-green-800">
+                        Intended meaning: {selected.option.meaning}
+                      </p>
+                    )}
                   </div>
                 ))
               ) : (
@@ -375,9 +378,48 @@ export default function NormalChats() {
                 </p>
               )}
               <form onSubmit={event => { event.preventDefault(); beginReview(); }} className="flex gap-2">
-                <input className="field" value={content}
-                  onChange={event => setContent(event.target.value)}
-                  placeholder="Write a message…" disabled={!active || reviewLoading} />
+                <div className="relative min-w-0 flex-1">
+                  {!dismissedLive && (liveLoading || liveAnalysis?.needs_clarification) && (
+                    <div className="absolute bottom-full left-0 right-0 z-20 mb-2 max-h-72 overflow-y-auto rounded-xl border border-amber-200 bg-amber-50 p-3 shadow-lg">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="font-semibold text-amber-900">Meaning suggestions</p>
+                          <p className="mt-1 text-xs text-slate-600">
+                            {liveLoading ? 'Checking possible meanings…' : 'Choose an option to replace your draft with a clarified sentence.'}
+                          </p>
+                        </div>
+                        <button type="button" className="text-xs text-slate-600"
+                          onClick={() => { setDismissedLive(true); setLiveAnalysis(null); }}>
+                          Dismiss
+                        </button>
+                      </div>
+                      {liveAnalysis?.ambiguities.map((item, index) => (
+                        <div key={`${item.text_span}-${index}`} className="mt-2 rounded-lg bg-white p-3">
+                          <p className="text-sm font-semibold">{item.text_span} · {item.type}</p>
+                          <div className="mt-2 space-y-2">
+                            {item.interpretations.map((option, optionIndex) => (
+                              <button key={optionIndex} type="button"
+                                className="block w-full rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-left hover:bg-indigo-100"
+                                onClick={() => applyLiveSuggestion(item, option)}>
+                                <span className="block text-xs font-semibold text-indigo-900">{option.label || option.meaning}</span>
+                                <span className="mt-1 block text-xs text-slate-600">{option.paraphrase}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <input className="field" value={content}
+                    onChange={event => {
+                      setContent(event.target.value);
+                      setOriginalDraft(null);
+                      setDraftSelection(null);
+                      setSelected(null);
+                      setDismissedLive(false);
+                    }}
+                    placeholder="Write a message…" disabled={!active || reviewLoading} />
+                </div>
                 <button className="btn flex gap-2 items-center" disabled={!active || !content.trim() || reviewLoading}>
                   {reviewLoading && <Loader2 size={16} className="animate-spin" />}
                   {reviewLoading ? 'Checking…' : 'Review'}
