@@ -1,12 +1,17 @@
+import asyncio
+from datetime import datetime, timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app import ambiguity_llm
+from app.ambiguity_llm import InvalidProviderResponse, ProviderNotConfigured
 from app import main
 from app.database import Base, get_db
-from app.models import DirectMessage, PendingChatMessage, PendingDirectMessage, User
+from app.models import DirectMessage, PendingChatMessage, PendingDirectMessage, StudyResult, User
 from app.security import create_token
 
 
@@ -235,3 +240,145 @@ def test_private_chat_external_context_is_sender_scoped_and_confirmation_is_requ
     assert len(client.get(
         f"/api/direct-chats/{chat_id}/messages", headers=auth(owner_token)
     ).json()) == 3
+
+
+def test_randomized_study_quiz_selects_questions_and_preserves_correct_answers(api_client):
+    client, test_sessions = api_client
+    _, token = create_user(test_sessions, "Learner", "learner@example.test")
+    response = client.post(
+        "/api/study/quiz",
+        json={"count": 8, "category": None},
+        headers=auth(token),
+    )
+    assert response.status_code == 200
+    quiz = response.json()
+    assert len(quiz["questions"]) == 8
+    assert len({question["id"] for question in quiz["questions"]}) == 8
+    assert all(
+        0 <= question["answer"] < len(question["options"])
+        for question in quiz["questions"]
+    )
+
+    unavailable_category = client.post(
+        "/api/study/quiz",
+        json={"count": 2, "category": "Reference Resolution"},
+        headers=auth(token),
+    )
+    assert unavailable_category.status_code == 400
+
+
+def test_study_progress_returns_user_scoped_graph_data(api_client):
+    client, test_sessions = api_client
+    user_id, token = create_user(test_sessions, "Learner", "learner2@example.test")
+    other_id, _ = create_user(test_sessions, "Other", "other-learner@example.test")
+    with test_sessions() as db:
+        db.add_all([
+            StudyResult(
+                user_id=user_id,
+                category="Semantic Preservation",
+                score=4,
+                total=5,
+                created_at=datetime.utcnow() - timedelta(days=1),
+            ),
+            StudyResult(
+                user_id=user_id,
+                category="Semantic Preservation",
+                score=2,
+                total=3,
+            ),
+            StudyResult(user_id=other_id, category="Other", score=0, total=10),
+        ])
+        db.commit()
+
+    response = client.get("/api/study/progress", headers=auth(token))
+    assert response.status_code == 200
+    progress = response.json()
+    assert progress["attempts"] == 2
+    assert progress["questions_answered"] == 8
+    assert progress["correct"] == 6
+    assert len(progress["trend"]) == 7
+    assert progress["categories"] == [{
+        "category": "Semantic Preservation",
+        "attempts": 2,
+        "questions_answered": 8,
+        "correct": 6,
+        "accuracy": 75.0,
+    }]
+    assert len(progress["recent_attempts"]) == 2
+
+
+def test_study_flashcards_require_configured_provider_and_return_validated_cards(
+    api_client, monkeypatch
+):
+    client, test_sessions = api_client
+    _, token = create_user(test_sessions, "Learner", "learner3@example.test")
+    observed = {}
+
+    async def generate_cards(content, count, allow_external_provider=False):
+        observed.update(content=content, count=count, external=allow_external_provider)
+        return "ollama", [
+            {"front": f"Question {index}", "back": f"Answer {index}"}
+            for index in range(count)
+        ]
+
+    monkeypatch.setattr(main, "generate_study_flashcards", generate_cards)
+    response = client.post(
+        "/api/study/flashcards",
+        json={
+            "content": "Review lexical ambiguity and context.",
+            "count": 3,
+            "allow_external_provider": False,
+        },
+        headers=auth(token),
+    )
+    assert response.status_code == 200
+    assert response.json()["provider"] == "ollama"
+    assert len(response.json()["flashcards"]) == 3
+    assert observed == {
+        "content": "Review lexical ambiguity and context.",
+        "count": 3,
+        "external": False,
+    }
+
+    async def no_provider(*_args, **_kwargs):
+        raise ProviderNotConfigured()
+
+    monkeypatch.setattr(main, "generate_study_flashcards", no_provider)
+    unavailable = client.post(
+        "/api/study/flashcards",
+        json={"content": "Study material", "count": 3},
+        headers=auth(token),
+    )
+    assert unavailable.status_code == 503
+
+
+def test_study_flashcard_generation_validates_provider_response(monkeypatch):
+    observed = {}
+
+    async def valid_response(prompt, payload, allow_external_provider):
+        observed.update(prompt=prompt, payload=payload, external=allow_external_provider)
+        return "ollama", {
+            "flashcards": [
+                {"front": "What is lexical ambiguity?", "back": "A word has multiple plausible meanings."},
+                {"front": "Why use context?", "back": "Context can resolve which meaning is intended."},
+                {"front": "What is active recall?", "back": "Retrieving information from memory."},
+            ]
+        }
+
+    monkeypatch.setattr(ambiguity_llm, "_request_json", valid_response)
+    provider, cards = asyncio.run(
+        ambiguity_llm.generate_study_flashcards(
+            "Study lexical ambiguity.", 3, allow_external_provider=False
+        )
+    )
+    assert provider == "ollama"
+    assert len(cards) == 3
+    assert observed["payload"] == {"study_material": "Study lexical ambiguity.", "count": 3}
+    assert observed["external"] is False
+
+    async def invalid_response(*_args, **_kwargs):
+        return "ollama", {"flashcards": [{"front": "", "back": "Answer"}]}
+
+    monkeypatch.setattr(ambiguity_llm, "_request_json", invalid_response)
+    with pytest.raises(InvalidProviderResponse):
+        asyncio.run(ambiguity_llm.generate_study_flashcards("Study material.", 3))

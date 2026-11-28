@@ -1,4 +1,4 @@
-import json, io, secrets
+import json, io, random, secrets
 from datetime import datetime, timedelta
 from pathlib import Path
 from starlette.concurrency import run_in_threadpool
@@ -12,9 +12,10 @@ import fitz
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from .models import User, Conversation, Message, IntentPassport, StudyResult, UserDocument, Feedback, AmbiguityCorrection, DocumentChunk, EmailActionToken, EmailVerificationStatus, DirectConversation, DirectMessage, PendingDirectMessage, PendingChatMessage
-from .schemas import RegisterIn, LoginIn, ConversationIn, MessageIn, IntentIn, PreferenceIn, FeedbackIn, StudyAnswerIn, AmbiguityAnalyzeIn, AmbiguityResolveIn, MeaningRadarAnalyzeIn, MeaningRadarRewriteIn, ChatAnalysisIn, ChatRewriteIn, ChatConfirmIn, ChatCancelIn, AmbiguityCorrectionIn
+from .schemas import RegisterIn, LoginIn, ConversationIn, MessageIn, IntentIn, PreferenceIn, FeedbackIn, StudyAnswerIn, StudyQuizIn, StudyFlashcardsIn, AmbiguityAnalyzeIn, AmbiguityResolveIn, MeaningRadarAnalyzeIn, MeaningRadarRewriteIn, ChatAnalysisIn, ChatRewriteIn, ChatConfirmIn, ChatCancelIn, AmbiguityCorrectionIn
 from .security import hash_password, verify_password, create_token, current_user, user_from_token
 from .ai import analyze_text, semantic_check
+from .ambiguity_llm import InvalidProviderResponse, ProviderNotConfigured, ProviderRequestFailed, generate_study_flashcards
 from .ambiguity import analyze_ambiguity, resolve_ambiguity
 from .ambiguity_service import AmbiguityResult, analyze_meaning, rewrite_sentence, SentenceRewriteResult
 from .realtime import hub as chat_hub
@@ -446,19 +447,89 @@ def intents(db: Session = Depends(get_db), user: User = Depends(current_user)):
              "structured_data": json.loads(x.structured_data or "{}"), "approved": x.approved}
             for x in rows]
 
+
+STUDY_QUESTIONS = [
+    {"id": 1, "category": "Ambiguity Identification", "question": "What is unclear in 'Meet me there later'?",
+     "options": ["The place and time are unspecified", "The speaker is unspecified", "Nothing is unclear"], "answer": 0,
+     "explanation": "'There' needs a known place and 'later' needs a clearer time."},
+    {"id": 2, "category": "Meaning Interpretation", "question": "Which word can have multiple meanings?",
+     "options": ["Chair", "Bank", "Blue"], "answer": 1,
+     "explanation": "'Bank' may mean a financial institution or the side of a river."},
+    {"id": 3, "category": "Semantic Preservation", "question": "Original: 'Do not submit before Friday.' Which rewrite preserves the restriction?",
+     "options": ["Submit before Friday", "Please wait until Friday or later to submit", "Submit any time"],
+     "answer": 1, "explanation": "The rewrite preserves the restriction against submitting before Friday."},
+    {"id": 4, "category": "Ambiguity Identification", "question": "What are two readings of 'I saw her duck'?",
+     "options": ["I saw her lower her head, or I saw a duck belonging to her", "I saw her call someone, or I saw her leave", "It has only one reading"],
+     "answer": 0, "explanation": "'Duck' can be a bird or an action, and 'her duck' can be parsed differently."},
+    {"id": 5, "category": "Reference Resolution", "question": "Why can 'John told Mark that he was late' be unclear?",
+     "options": ["The time is missing", "'He' could refer to John or Mark", "The action is missing"],
+     "answer": 1, "explanation": "The pronoun 'he' has two possible people it could refer to."},
+    {"id": 6, "category": "Ambiguity Identification", "question": "In 'She watched the man with a telescope', what could 'with a telescope' describe?",
+     "options": ["The way she watched, or something the man had", "The time she watched", "Only the telescope's owner"],
+     "answer": 0, "explanation": "The phrase can describe the instrument used to watch or the man's possession."},
+    {"id": 7, "category": "Meaning Interpretation", "question": "What is ambiguous about 'old men and women'?",
+     "options": ["Whether the women are also old", "Whether the men are people", "Whether there is more than one woman"],
+     "answer": 0, "explanation": "The adjective 'old' may apply to both groups or only to the men."},
+    {"id": 8, "category": "Ambiguity Identification", "question": "Why can 'The chicken is ready to eat' have two readings?",
+     "options": ["The chicken may be ready for someone to eat, or ready to eat food", "The chicken's location is unclear", "It has no ambiguity"],
+     "answer": 0, "explanation": "The chicken may be the food being eaten or the one doing the eating."},
+    {"id": 9, "category": "Semantic Preservation", "question": "Which rewrite best preserves 'Only Maya reviewed every draft'?",
+     "options": ["Maya reviewed every draft, and no one else did", "Maya reviewed one draft", "Everyone reviewed every draft"],
+     "answer": 0, "explanation": "The rewrite preserves both 'only Maya' and 'every draft'."},
+    {"id": 10, "category": "Semantic Preservation", "question": "Which rewrite preserves 'Do not share the document outside the team'?",
+     "options": ["Share it with anyone", "Keep it within the team; do not share it elsewhere", "Do not read the document"],
+     "answer": 1, "explanation": "The rewrite keeps the original restriction on sharing."},
+]
+
+
 @app.get("/api/study/questions")
 def study_questions(user: User = Depends(current_user)):
     return [
-      {"id": 1, "category": "Ambiguity Identification", "question": "What is unclear in 'Meet me there later'?",
-       "options": ["The place and time are unspecified", "The speaker is unspecified", "Nothing is unclear"], "answer": 0,
-       "explanation": "'There' needs a known place and 'later' needs a clearer time."},
-      {"id": 2, "category": "Meaning Interpretation", "question": "Which word can have multiple meanings?",
-       "options": ["Chair", "Bank", "Blue"], "answer": 1,
-       "explanation": "'Bank' may mean a financial institution or the side of a river."},
-      {"id": 3, "category": "Semantic Preservation", "question": "Original: 'Do not submit before Friday.' Which rewrite preserves negation?",
-       "options": ["Submit before Friday", "Please wait until Friday or later to submit", "Submit any time"],
-       "answer": 1, "explanation": "The rewrite preserves the restriction against submitting before Friday."}
+        {**question, "options": list(question["options"])}
+        for question in STUDY_QUESTIONS
     ]
+
+
+@app.post("/api/study/quiz")
+def generate_study_quiz(data: StudyQuizIn, user: User = Depends(current_user)):
+    eligible = [
+        question for question in STUDY_QUESTIONS
+        if not data.category or question["category"] == data.category
+    ]
+    if data.count > len(eligible):
+        raise HTTPException(400, "Not enough questions in the selected category")
+
+    rng = random.SystemRandom()
+    questions = rng.sample(eligible, data.count)
+    randomized = []
+    for question in questions:
+        item = {**question, "options": list(question["options"])}
+        correct_option = item["options"][item["answer"]]
+        rng.shuffle(item["options"])
+        item["answer"] = item["options"].index(correct_option)
+        randomized.append(item)
+    return {
+        "category": data.category or "Mixed practice",
+        "questions": randomized,
+    }
+
+
+@app.post("/api/study/flashcards")
+async def study_flashcards(data: StudyFlashcardsIn, user: User = Depends(current_user)):
+    try:
+        provider, cards = await generate_study_flashcards(
+            data.content,
+            data.count,
+            allow_external_provider=data.allow_external_provider,
+        )
+    except ProviderNotConfigured as exc:
+        raise HTTPException(
+            503,
+            "No permitted AI provider is configured. Enable external AI consent or configure a local provider.",
+        ) from exc
+    except (InvalidProviderResponse, ProviderRequestFailed) as exc:
+        raise HTTPException(502, "The configured AI provider could not generate valid flashcards.") from exc
+    return {"provider": provider, "flashcards": cards}
 
 @app.post("/api/study/results")
 def study_result(data: StudyAnswerIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
@@ -470,10 +541,63 @@ def study_result(data: StudyAnswerIn, db: Session = Depends(get_db), user: User 
 
 @app.get("/api/study/progress")
 def study_progress(db: Session = Depends(get_db), user: User = Depends(current_user)):
-    rows = db.query(StudyResult).filter_by(user_id=user.id).all()
+    rows = db.query(StudyResult).filter_by(user_id=user.id).order_by(
+        StudyResult.created_at.asc(), StudyResult.id.asc()
+    ).all()
     total = sum(x.total for x in rows); score = sum(x.score for x in rows)
+    today = datetime.utcnow().date()
+    daily = {}
+    for offset in range(6, -1, -1):
+        day = today - timedelta(days=offset)
+        daily[day.isoformat()] = {"questions": 0, "correct": 0}
+    categories = {}
+    for row in rows:
+        if row.created_at:
+            day_key = row.created_at.date().isoformat()
+            if day_key in daily:
+                daily[day_key]["questions"] += row.total
+                daily[day_key]["correct"] += row.score
+        summary = categories.setdefault(
+            row.category,
+            {"attempts": 0, "questions_answered": 0, "correct": 0},
+        )
+        summary["attempts"] += 1
+        summary["questions_answered"] += row.total
+        summary["correct"] += row.score
+
+    trend = [
+        {
+            "date": day,
+            "questions": values["questions"],
+            "correct": values["correct"],
+            "accuracy": round(values["correct"] / values["questions"] * 100, 1)
+            if values["questions"] else 0,
+        }
+        for day, values in daily.items()
+    ]
+    category_summary = [
+        {
+            "category": category,
+            **values,
+            "accuracy": round(values["correct"] / values["questions_answered"] * 100, 1)
+            if values["questions_answered"] else 0,
+        }
+        for category, values in sorted(categories.items())
+    ]
+    recent_attempts = [
+        {
+            "category": row.category,
+            "score": row.score,
+            "total": row.total,
+            "accuracy": round(row.score / row.total * 100, 1) if row.total else 0,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in reversed(rows[-8:])
+    ]
     return {"attempts": len(rows), "questions_answered": total, "correct": score,
-            "accuracy": round(score / total * 100, 1) if total else 0}
+            "accuracy": round(score / total * 100, 1) if total else 0,
+            "trend": trend, "categories": category_summary,
+            "recent_attempts": recent_attempts}
 
 @app.post("/api/documents")
 async def upload_document(

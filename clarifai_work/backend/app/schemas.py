@@ -47,6 +47,24 @@ class StudyAnswerIn(BaseModel):
     total: int
 
 
+class StudyQuizIn(BaseModel):
+    count: int = Field(default=5, ge=1, le=10)
+    category: Optional[str] = Field(default=None, max_length=80)
+
+
+class StudyFlashcardsIn(BaseModel):
+    content: str = Field(min_length=2, max_length=6000)
+    count: int = Field(default=6, ge=3, le=12)
+    allow_external_provider: bool = False
+
+    @field_validator("content")
+    @classmethod
+    def reject_blank_content(cls, value):
+        if not value.strip():
+            raise ValueError("Study material is required")
+        return value.strip()
+
+
 class AmbiguityAnalyzeIn(BaseModel):
     sentence: str = Field(min_length=1, max_length=10000)
     conversation_context: list[str] = Field(default_factory=list)

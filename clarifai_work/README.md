@@ -82,6 +82,12 @@ This creates `federated_ambiguity.pt` in the current directory. The bundled CSV 
 ## Important implementation notes
 This is an integrated hackathon prototype, not a production-certified system. It includes working authentication, persisted chats, ambiguity analysis, intent passports, semantic checks, study exercises/progress, PDF text extraction, user preferences, and a simulated FL round. Real-time WebSockets, end-to-end encryption, production email verification/password reset delivery, secure aggregation, differential privacy, and validated multilingual model quality require additional infrastructure and testing. Federated learning is explicitly marked as a simulation.
 
+### Study dashboard and practice
+
+The Overview dashboard summarizes the signed-in user's study history with a seven-day accuracy graph, category accuracy, recent sessions, and feedback acceptance. Study Mode can create randomized quizzes from the built-in question bank and save scores to the existing study history. AI flashcards are generated from a topic or notes using the configured ambiguity provider; remote-provider use requires the user's explicit consent in the UI, while a configured local Ollama provider can be used without sending the study material externally.
+
+The study APIs are `POST /api/study/quiz`, `POST /api/study/flashcards`, and `GET /api/study/progress`. Flashcard generation requires an available provider configured through the existing `AMBIGUITY_PROVIDER`/Ollama or OpenAI-compatible settings. No new database tables or migrations are required.
+
 Before deployment:
 - Set a strong unique `SECRET_KEY`.
 - Use PostgreSQL and HTTPS.

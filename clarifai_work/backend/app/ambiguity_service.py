@@ -1,9 +1,13 @@
 """Validated Meaning Radar analysis with an explicitly limited local fallback."""
+import inspect
+import asyncio
 import re
 from difflib import SequenceMatcher
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from .linguistic_rag import retrieve_linguistic_knowledge
 
 from .ambiguity_llm import (
     InvalidProviderResponse,
@@ -253,15 +257,51 @@ def _validated_result(text, payload, provider, status):
         confidence_notice="Confidence is an estimate, not a calibrated or guaranteed probability.",
     ).model_dump()
 
-
-async def analyze_meaning(text, conversation_context=None, allow_external_provider=False):
+async def analyze_meaning(
+    text,
+    conversation_context=None,
+    allow_external_provider=False,
+):
     try:
+        # Retrieve relevant linguistic knowledge.
+        try:
+            retrieved_knowledge = await asyncio.to_thread(
+                retrieve_linguistic_knowledge,
+                text,
+                top_k=5,
+                min_relevance=0.30,
+            )
+        except Exception:
+            retrieved_knowledge = []
+
+        # Prepare provider arguments.
+        provider_kwargs = {
+            "conversation_context": conversation_context,
+            "allow_external_provider": allow_external_provider,
+        }
+
+        # Support both the updated provider and older test mocks.
+        provider_signature = inspect.signature(analyze_with_provider)
+
+        supports_retrieval = (
+            "retrieved_knowledge" in provider_signature.parameters
+            or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in provider_signature.parameters.values()
+            )
+        )
+
+        if supports_retrieval:
+            provider_kwargs["retrieved_knowledge"] = retrieved_knowledge
+
+        # Analyze the complete sentence.
         provider, payload = await analyze_with_provider(
             text,
-            conversation_context=conversation_context,
-            allow_external_provider=allow_external_provider,
+            **provider_kwargs,
         )
+
         return _validated_result(text, payload, provider, "success")
+
     except (
         ProviderNotConfigured,
         InvalidProviderResponse,
@@ -271,18 +311,23 @@ async def analyze_meaning(text, conversation_context=None, allow_external_provid
     ):
         provider = configured_provider(allow_external_provider) or "none"
         hits = _fallback(text, conversation_context)
+
         return _validated_result(text, {
             "ambiguities": hits,
             "is_ambiguous": bool(hits),
             "needs_clarification": bool(hits),
-            "resolved_interpretation": _fallback_resolved(text, conversation_context),
+            "resolved_interpretation": _fallback_resolved(
+                text, conversation_context
+            ),
             "overall_explanation": (
                 "The local fallback found possible ambiguity using limited linguistic patterns."
-                if hits else "No significant ambiguity detected in this sentence by the limited local fallback."
+                if hits else
+                "No significant ambiguity detected by the limited local fallback."
             ),
-            "clarification_question": "Which interpretation did you intend?" if hits else None,
+            "clarification_question": (
+                "Which interpretation did you intend?" if hits else None
+            ),
         }, provider, "fallback")
-
 
 def _fallback_resolved(text, conversation_context=None):
     bank = re.search(r"\bbank\b", text, re.I)

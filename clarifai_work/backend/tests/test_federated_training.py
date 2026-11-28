@@ -25,7 +25,7 @@ def test_simulated_fedavg_trains_three_clients_and_saves_checkpoint(tmp_path):
     model, checkpoint = load_checkpoint(checkpoint_path)
     assert model is not None
     assert checkpoint["rounds"] == 2
-    assert checkpoint["dataset_count"] == 50
+    assert checkpoint["dataset_count"] == 80
 
 
 def test_dataset_validation_rejects_missing_or_invalid_labels(tmp_path):
